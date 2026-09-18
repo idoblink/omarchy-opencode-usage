@@ -1,0 +1,32 @@
+[Unit]
+Description=Write OpenCode usage record for the Omarchy agents panel
+
+[Service]
+Type=oneshot
+# All four paths the collector touches (opencode.db, the output record,
+# shell.json, opencode.json) are derived from these three env vars at
+# module scope -- pin them so a stray ~/.config/environment.d/ entry
+# cannot redirect any of them.
+Environment=XDG_DATA_HOME=%h/.local/share
+Environment=XDG_STATE_HOME=%h/.local/state
+Environment=XDG_CONFIG_HOME=%h/.config
+
+# Optional: count only one OpenCode provider. Unset counts all of them.
+# Set it here (or via `systemctl --user edit opencode-usage.service`),
+# not in your shell -- the timer never sources your shell rc.
+#Environment=OMARCHY_OPENCODE_PROVIDER=myprovider
+
+ExecStart=/usr/bin/env python3 %h/.local/bin/omarchy-agent-usage-opencode
+
+# This collector never makes a network call. PrivateNetwork turns that from
+# "true because no import does it today" into a kernel-enforced property
+# that survives any future edit. NOT ProtectHome: it would hide the write
+# target under ~/.local/state.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes

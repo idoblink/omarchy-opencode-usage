@@ -1,0 +1,907 @@
+#!/usr/bin/python3
+"""Collect OpenCode usage into one display-ready JSON record.
+
+Writes ~/.local/state/omarchy/agents/usage/opencode.json in the same
+contract the stock omarchy-agent-usage-{claude,codex,fireworks} collectors
+use, so the existing Agents bar panel renders an OpenCode tab.
+
+NOT invoked by omarchy-agent-usage-update: that script only globs
+"$OMARCHY_PATH"/bin/omarchy-agent-usage-* (the package tree), so a
+collector installed under ~/.local/bin is never discovered by it. The
+panel *watches the records directory* and will render any valid record it
+finds there, but the *refresh path* only runs first-party collectors --
+so this script ships its own systemd --user timer (opencode-usage.timer)
+rather than relying on an extension point that does not exist for a user.
+
+Design constraints, briefly:
+  - Read-only: file:...?mode=ro (the actual write-blocking control) plus
+    PRAGMA query_only (reversible in-process, kept anyway, never relied on
+    alone) -- never immutable=1, because the DB has a live WAL. A
+    sqlite3.set_authorizer callback is DENY-BY-DEFAULT against a
+    (table, column) allowlist: exactly the two columns this script reads
+    are permitted, everything else -- including a column added later to an
+    already-allowed table -- is denied. The spec forbids by column, not by
+    table, so only an allowlist actually expresses that.
+  - No network call, ever. No credential is read. limits is always [].
+  - session.cost is never read. Against a local/self-hosted gateway,
+    SUM(session.cost) is 0.0 for every session because local inference has
+    no price attached. A cost figure here would be a confident lie, not a
+    zero. If you point OpenCode at a paid provider, cost is still not
+    reported -- this collector does not claim to price anything.
+  - Model ids are sanitized to a tight charset and the number of distinct
+    model keys is capped; anything failing either check becomes "other".
+    modelUsage/todayTokensByModel keys are nested strings that reach a
+    user's sync folder verbatim if syncMode is ever turned on, so the key
+    space must stay bounded and boring no matter what the DB contains.
+  - The emitted record is shape-asserted before it is written: exact key
+    set, and every string value constrained to a tight, boring charset.
+  - Could-not-answer vs never-asked: a not-ready record with honestly
+    all-zero counters renders identically to a machine that has never run
+    OpenCode -- Main.qml's providerHasData() gate hides the tab either way.
+    So when a scan fails AND a prior opencode.json with real totals
+    exists, this run carries those totals forward (ready:false, the
+    reason still stated, a stale-totals note added) so the tab survives.
+    A fresh machine with no prior record still gets no tab -- nothing is
+    manufactured. See load_prior_stats_for_fallback().
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+AGENT_ID = "opencode"
+AGENT_NAME = "OpenCode"
+TIER_LABEL = "Local gateway"
+
+# Which OpenCode provider to count. Empty (the default) counts every
+# provider, which is what you want unless you run more than one and care
+# about only one of them.
+#
+# Set it with the environment variable, never by reading opencode.json:
+#
+#     OMARCHY_OPENCODE_PROVIDER=myprovider
+#
+# That asymmetry is deliberate, not an oversight. A per-project
+# opencode.json can move the configured provider block, so reading the
+# filter out of the same file it is meant to filter would let a single
+# edit move the check and the target together, and the collector would
+# cheerfully report "all good" about the wrong thing. The filter comes
+# from the environment (pinned in the systemd unit); config drift is
+# *reported* (see detect_provider_drift), never authoritative.
+PROVIDER = os.environ.get("OMARCHY_OPENCODE_PROVIDER", "").strip()
+
+# Model ids become object keys in the emitted record, and that record can
+# reach a user's sync folder verbatim. So the key space is bounded two
+# ways rather than by an allowlist of one person's model names: a strict
+# charset, and a cap on how many distinct keys may appear. Anything that
+# fails either test is folded into "other" -- which is a real answer, not
+# a silent drop.
+MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z")
+MAX_MODEL_KEYS = 24
+
+# Documentation ONLY -- the real enforcement below is ALLOWED_COLUMNS
+# (deny-by-default), not this list. A table-only deny list says nothing
+# about a column added to a table NOT in this set (session,
+# session_message, project, ...), which is exactly the gap a review of an
+# earlier draft found. account/control_account hold OAuth tokens; credential holds
+# integration secrets; session_share holds share secrets and URLs;
+# session_input, part and todo hold free-text prompt/tool content; event is
+# an unbounded activity firehose.
+FORBIDDEN_TABLES = frozenset(
+    {
+        "account",
+        "control_account",
+        "credential",
+        "session_share",
+        "session_input",
+        "part",
+        "todo",
+        "event",
+    }
+)
+
+# The load-bearing control: the ONLY (table, column) pairs this
+# connection is permitted to read. Deny-by-default, checked case-insensitive
+# (a table or column declared in a different case must not silently bypass
+# this), so a table added later, a column added to `message`, or the
+# `session_message` table that already exists at 0 rows today as `message`'s
+# event-sourced successor, are all denied automatically -- nothing needs to
+# be added here for a NEW risk to stay blocked, only for a new READ to be
+# permitted.
+ALLOWED_COLUMNS = frozenset(
+    {
+        ("message", "session_id"),
+        ("message", "data"),
+    }
+)
+
+RECORD_KEYS = frozenset(
+    {
+        "schemaVersion",
+        "id",
+        "name",
+        "updatedAt",
+        "ready",
+        "hasLocalStats",
+        "tierLabel",
+        "usageStatusText",
+        "authHelpText",
+        "limits",
+        "todayPrompts",
+        "todaySessions",
+        "todayTotalTokens",
+        "todayTokensByModel",
+        "recentDays",
+        "totalPrompts",
+        "totalSessions",
+        "activeDays",
+        "activeDates",
+        "modelUsage",
+    }
+)
+
+# Deliberately boring: letters, digits, space, dot, underscore, colon, plus,
+# hyphen. Every string this collector emits -- ids, dates, and the
+# hand-authored status/help sentences -- is written to fit this, so the
+# shape assertion at the end is a real check, not a formality. Matched with
+# fullmatch(), never match() with a trailing "$", which accepts a trailing
+# newline.
+STRING_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:+-]{0,64}")
+
+# usageStatusText and authHelpText are NOT interchangeable-length fields,
+# even though both pass through the same 200-char charset gate below --
+# that gate is a SAFETY ceiling, not the real display budget of either one.
+# Measured by rendering (grim), not assumed:
+#   - usageStatusText fills PanelHero.qml's metaText: ONE line, ElideRight,
+#     no wrap. The panel's content width is a fixed constant
+#     (Panel.qml: contentWidth: panel.fittedContentWidth(Style.space(380)),
+#     not screen-width-dependent, so this is the only case, not a sample of
+#     one) -- observed hard truncation around ~42 characters at that width.
+#     A 92-char combined string ellipsized after ~42, silently deleting the
+#     carry-forward staleness clause. Every constant below that can appear
+#     ALONE in usageStatusText is kept well under that (max 35 here), and
+#     build_record() below never concatenates two of these into that field
+#     any more -- exactly the mistake that caused the truncation.
+#   - authHelpText fills a SEPARATE Text element (Panel.qml ~line 506) with
+#     wrapMode: Text.WordWrap and no elide, in a card whose height grows to
+#     fit (implicitHeight: statusText.implicitHeight + ...). It wraps
+#     instead of truncating, confirmed by rendering a two-clause string.
+#     Supplementary notes (stale-totals, provider-drift) belong here, not
+#     in usageStatusText, and can afford to be a full sentence.
+TEXT_FIELD_RE = re.compile(r"[A-Za-z0-9 ._:+-]{0,200}")
+TEXT_FIELDS = frozenset({"usageStatusText", "authHelpText"})
+
+# usageStatusText candidates -- ONE of these, alone, never concatenated.
+STATUS_DB_MISSING = "No OpenCode database found"
+HELP_DB_MISSING = "Run opencode to create local usage data"
+STATUS_DB_UNREADABLE = "OpenCode database unreadable"
+HELP_DB_UNREADABLE = "Check permissions on the OpenCode data directory"
+STATUS_SCHEMA_UNREADABLE = "OpenCode database schema unreadable"
+HELP_SCHEMA_UNREADABLE = "Restart opencode to rebuild its local database"
+STATUS_NO_MATCH = "No OpenCode usage recorded yet"
+HELP_NO_MATCH = "Start a chat in OpenCode to record usage"
+STATUS_GENERIC_FAILURE = "OpenCode collector failed"
+STATUS_PROVIDER_DRIFT = "Provider config drift detected"
+HELP_PROVIDER_DRIFT = "Check the configured OpenCode provider"
+
+# authHelpText-only: a supplementary clause, never usageStatusText.
+STATUS_STALE_TOTALS = "Totals shown are carried over from the last successful scan"
+
+# How long a previous record's real totals may be shown again while the DB
+# is unreadable, before this collector prefers to show nothing over an
+# increasingly misleading "recent" total (a carried-forward number must
+# never silently become permanent). Seven days matches the grain of the
+# data itself -- recentDays/activeDates already operate day by day, so an
+# outage wider than that is a different situation, not the same one still
+# in progress.
+STALE_CARRY_FORWARD_MAX_AGE = dt.timedelta(days=7)
+
+# The subset of the record that is pure historical counters, as opposed to
+# this run's own verdict (ready/hasLocalStats/status text/updatedAt). This
+# is exactly what gets carried forward from a prior record, and exactly
+# what Main.qml's providerHasData() looks at (minus limits/balance, which
+# this collector never emits) to decide whether the tab exists at all.
+STAT_KEYS = frozenset(
+    {
+        "todayPrompts",
+        "todaySessions",
+        "todayTotalTokens",
+        "todayTokensByModel",
+        "recentDays",
+        "modelUsage",
+        "totalPrompts",
+        "totalSessions",
+        "activeDays",
+        "activeDates",
+    }
+)
+
+
+class NotReady(Exception):
+    """The DB could not be scanned at all -- a could-not-answer state.
+
+    Distinct from "scanned fine, zero matching rows found", which is a
+    said-zero state and is handled separately in build_record().
+    """
+
+    def __init__(self, status_text: str, auth_help: str = "") -> None:
+        super().__init__(status_text)
+        self.status_text = status_text
+        self.auth_help = auth_help
+
+
+def data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+
+
+def state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+
+
+def config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+DB_PATH = data_home() / "opencode" / "opencode.db"
+OUTPUT_PATH = state_home() / "omarchy" / "agents" / "usage" / "opencode.json"
+SHELL_JSON_PATH = config_home() / "omarchy" / "shell.json"
+OPENCODE_CONFIG_PATH = config_home() / "opencode" / "opencode.json"
+
+
+def number(value: Any) -> int:
+    try:
+        n = float(value or 0)
+        return round(n) if n == n else 0  # NaN check: n == n is False for NaN
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError fires two ways: float(10**400) converting a huge int,
+        # and round(float("inf")) converting an infinite float to int. Both
+        # are reachable from DB content, and this must fail safe on its own
+        # rather than depend on a caller's catch-all (feedback_recovery_path
+        # shape: a guard that only works because something else also guards
+        # is not a guard).
+        return 0
+
+
+def local_date_string() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%d")
+
+
+def recent_date_strings() -> list[str]:
+    today = dt.datetime.now().date()
+    return [(today - dt.timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(6, -1, -1)]
+
+
+def date_from_created_ms(value: Any) -> str:
+    try:
+        ms = float(value)
+        if ms <= 0:
+            return local_date_string()
+        return dt.datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OSError):
+        return local_date_string()
+
+
+def empty_bucket() -> dict[str, int]:
+    return {
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+    }
+
+
+def normalize_model_id(raw: Any, seen: set[str] | None = None) -> str:
+    """Bound the key space: strict charset, then a cap on distinct keys.
+
+    `seen` carries the model keys already admitted in this scan. Once
+    MAX_MODEL_KEYS distinct ids have been admitted, further new ids fold
+    into "other" rather than growing the record without limit. Ids already
+    admitted keep counting normally, so the cap never splits one model's
+    totals across two keys.
+    """
+    model = str(raw or "").strip()
+    if not MODEL_ID_RE.match(model):
+        return "other"
+    if seen is None:
+        return model
+    if model in seen:
+        return model
+    if len(seen) >= MAX_MODEL_KEYS:
+        return "other"
+    seen.add(model)
+    return model
+
+
+def format_context_occupancy(tokens: int) -> str:
+    """21238 -> '21.2k', 480 -> '480'. Raw magnitude only -- no percentage,
+    no ceiling, no colour: D4 (who owns the per-model ceiling) is deferred,
+    and deriving one from this DB was explicitly rejected, because
+    a per-model high-water mark moves whenever a session passes it and a
+    threshold built from it would chase its own history."""
+    if tokens >= 1000:
+        return f"{tokens / 1000:.1f}k"
+    return str(tokens)
+
+
+def empty_stats() -> dict[str, Any]:
+    """The could-not-answer shape: sparse, not date-stubbed zeros.
+
+    Used only when the DB itself could not be scanned. When the DB *was*
+    scanned and simply matched nothing, scan_opencode_db() below returns a
+    fully populated (genuinely zero) shape instead -- that is a real
+    answer, not an absence of one.
+    """
+    return {
+        "todayPrompts": 0,
+        "todaySessions": 0,
+        "todayTotalTokens": 0,
+        "todayTokensByModel": {},
+        "recentDays": [],
+        "modelUsage": {},
+        "totalPrompts": 0,
+        "totalSessions": 0,
+        "activeDays": 0,
+        "activeDates": [],
+    }
+
+
+def _is_count(value: Any) -> bool:
+    """A non-negative plain int -- excludes bool, which is an int subclass
+    in Python and would otherwise silently pass an isinstance(x, int) check
+    even though `"todayPrompts": true` is not a count."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _looks_like_valid_stats(stats: Any) -> bool:
+    """Structural AND charset validation of a candidate stats dict.
+
+    This exists because a prior opencode.json is untrusted input the
+    moment it is read back in -- it is this script's own past output, but
+    nothing stops it being hand-edited, truncated by a crash before the
+    replace, or written by some future version of this script with a
+    different shape. Every failure mode here returns False rather than
+    raising, and False must be indistinguishable to the caller from "no
+    prior record exists": both fall back to the always-safe empty shape.
+    """
+    try:
+        if not isinstance(stats, dict) or set(stats.keys()) != STAT_KEYS:
+            return False
+
+        for key in (
+            "todayPrompts",
+            "todaySessions",
+            "todayTotalTokens",
+            "totalPrompts",
+            "totalSessions",
+            "activeDays",
+        ):
+            if not _is_count(stats[key]):
+                return False
+
+        today_tokens = stats["todayTokensByModel"]
+        if not isinstance(today_tokens, dict) or not all(
+            isinstance(k, str) and _is_count(v) for k, v in today_tokens.items()
+        ):
+            return False
+
+        active_dates = stats["activeDates"]
+        if not isinstance(active_dates, list) or not all(isinstance(d, str) for d in active_dates):
+            return False
+
+        recent_days = stats["recentDays"]
+        if not isinstance(recent_days, list):
+            return False
+        for day in recent_days:
+            if not isinstance(day, dict) or set(day.keys()) != {"date", "messageCount"}:
+                return False
+            if not isinstance(day["date"], str) or not _is_count(day["messageCount"]):
+                return False
+
+        model_usage = stats["modelUsage"]
+        expected_bucket_keys = set(empty_bucket().keys())
+        if not isinstance(model_usage, dict):
+            return False
+        for model_id, bucket in model_usage.items():
+            if not isinstance(model_id, str) or not isinstance(bucket, dict):
+                return False
+            if set(bucket.keys()) != expected_bucket_keys:
+                return False
+            if not all(_is_count(v) for v in bucket.values()):
+                return False
+
+        # Last line: the exact charset every emitted string must satisfy.
+        # A structurally fine prior record could still carry a string (a
+        # model id, a date) that would fail the final shape assertion --
+        # catching that here means a malformed prior record can never
+        # abort THIS run's write, only forfeit its own carry-forward.
+        for candidate in _walk_strings(stats):
+            if not STRING_VALUE_RE.fullmatch(candidate):
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def _stats_have_real_data(stats: dict[str, Any]) -> bool:
+    """Mirrors Main.qml's providerHasData() gate (minus limits/balance,
+    which this collector never emits): a record whose counters are all
+    zero would not keep the tab visible anyway, so there is nothing worth
+    carrying forward -- falling through to empty_stats() has the same
+    effect and is simpler."""
+    return (
+        stats.get("totalPrompts", 0) > 0
+        or stats.get("totalSessions", 0) > 0
+        or stats.get("activeDays", 0) > 0
+        or stats.get("todayPrompts", 0) > 0
+        or stats.get("todaySessions", 0) > 0
+    )
+
+
+def load_prior_stats_for_fallback(output_path: Path) -> dict[str, Any] | None:
+    """Read this collector's OWN previous record back in, to carry its
+    totals forward when this run cannot reach the database.
+
+    This is the fix for the vanishing-tab defect: a not-ready record whose
+    counters are honestly all zero renders identically, to the panel, as a
+    machine that has never run OpenCode (Main.qml's providerHasData() gate
+    hides the tab either way) -- so "could not answer" and "never asked"
+    become indistinguishable exactly where it matters. Carrying forward a
+    real prior record's counters (with ready:false and the reason still
+    stated) is what lets the panel keep showing the tab with stale numbers
+    and an explanation, instead of showing nothing.
+
+    Treated as untrusted input despite being this script's own prior
+    output (see _looks_like_valid_stats): missing file, invalid JSON,
+    wrong shape, wrong types, an unparsable updatedAt, or a record older
+    than STALE_CARRY_FORWARD_MAX_AGE all return None. None must always be
+    safe to treat as "no usable prior record" -- never let this raise, and
+    never let a malformed prior record stop the write.
+    """
+    try:
+        raw = json.loads(output_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    try:
+        previous_time = dt.datetime.fromisoformat(str(raw.get("updatedAt")))
+        if previous_time.tzinfo is None:
+            previous_time = previous_time.replace(tzinfo=dt.timezone.utc)
+        age = dt.datetime.now(dt.timezone.utc) - previous_time
+    except Exception:
+        return None
+    if age > STALE_CARRY_FORWARD_MAX_AGE or age < dt.timedelta(0):
+        return None
+
+    stats = {key: raw.get(key) for key in STAT_KEYS}
+    if not _looks_like_valid_stats(stats):
+        return None
+    if not _stats_have_real_data(stats):
+        return None
+    return stats
+
+
+def _authorize_read(
+    action: int, arg1: str | None, arg2: str | None, db_name: str | None, trigger_name: str | None
+) -> int:
+    """Deny-by-default column authorizer: only ALLOWED_COLUMNS may be read.
+
+    Every non-read action (SQLITE_SELECT, SQLITE_FUNCTION for json_extract,
+    SQLITE_PRAGMA for query_only, SQLITE_TRANSACTION, ...) is allowed
+    unconditionally -- gating those would break the query this script
+    actually needs to run. Only SQLITE_READ (a column reference) is
+    checked, because that is where free text and secrets live. Table and
+    column names are lower-cased before comparison so a CamelCase-declared
+    table cannot silently bypass this.
+    """
+    if action != sqlite3.SQLITE_READ:
+        return sqlite3.SQLITE_OK
+    table = (arg1 or "").lower()
+    column = (arg2 or "").lower()
+    if (table, column) in ALLOWED_COLUMNS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+# Sanity check at import time: the allowlist must never name a table that
+# FORBIDDEN_TABLES also names -- if it ever did, the two controls would be
+# actively contradicting each other instead of the second being a superset
+# of the first's intent.
+assert not ({table for table, _column in ALLOWED_COLUMNS} & FORBIDDEN_TABLES), (
+    "ALLOWED_COLUMNS names a table also listed in FORBIDDEN_TABLES"
+)
+
+
+def scan_opencode_db(db_path: Path) -> tuple[dict[str, Any], int | None]:
+    """Read-only scan of message rows for this gateway's assistant traffic.
+
+    The query below only ever selects session_id and json_extract() paths
+    out of message.data, never `data` itself and never `*` -- but that is
+    convention, not enforcement. The enforcement is _authorize_read's
+    deny-by-default (table, column) allowlist, installed on this connection
+    before any query runs.
+
+    Returns (stats, latest_context_tokens). The second value is this run's
+    own live measurement of session context occupancy -- the newest
+    matching assistant row's tokens.input, tracked across ALL sessions
+    (not per-session), because whichever session produced the single most
+    recent message is definitionally the active one. It is None if no
+    qualifying row exists, and is intentionally NOT part of the stats dict:
+    it is a live "now" fact with no ceiling, never a persisted count, and
+    it must never be carried forward the way stats are (
+    Ben's "put the context number in the Agents tab" scope change).
+    """
+    if not db_path.is_file():
+        raise NotReady(STATUS_DB_MISSING, HELP_DB_MISSING)
+
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
+    except sqlite3.Error as exc:
+        raise NotReady(STATUS_DB_UNREADABLE, HELP_DB_UNREADABLE) from exc
+
+    try:
+        conn.execute("PRAGMA query_only = 1")
+        conn.set_authorizer(_authorize_read)
+
+        today = local_date_string()
+        recent_dates = recent_date_strings()
+        recent = {day: {"date": day, "messageCount": 0} for day in recent_dates}
+        sessions: set[str] = set()
+        active_days: set[str] = set()
+        today_sessions: set[str] = set()
+        today_tokens: dict[str, int] = {}
+        usage_by_model: dict[str, dict[str, int]] = {}
+        prompts = 0
+        today_prompt_count = 0
+        today_token_total = 0
+        seen_models: set[str] = set()
+        latest_context_time = -1.0
+        latest_context_tokens: int | None = None
+
+        query = (
+            "SELECT session_id, "
+            "json_extract(data, '$.role'), "
+            "json_extract(data, '$.providerID'), "
+            "json_extract(data, '$.modelID'), "
+            "json_extract(data, '$.tokens'), "
+            "json_extract(data, '$.time') "
+            "FROM message"
+        )
+
+        try:
+            rows = conn.execute(query)
+        except sqlite3.Error as exc:
+            raise NotReady(STATUS_SCHEMA_UNREADABLE, HELP_SCHEMA_UNREADABLE) from exc
+
+        for session_id, role, provider_id, model_id, tokens_json, time_json in rows:
+            # One malformed row must never abort the whole scan.
+            try:
+                if role != "assistant":
+                    continue
+                if PROVIDER and str(provider_id or "") != PROVIDER:
+                    continue
+
+                tokens = json.loads(tokens_json) if tokens_json else {}
+                cache = tokens.get("cache") or {}
+                input_tokens = number(tokens.get("input"))
+                # OpenCode keeps thinking tokens out of output; both are
+                # generated, so reasoning sums into outputTokens (A1).
+                output_tokens = number(tokens.get("output")) + number(tokens.get("reasoning"))
+                cache_read = number(cache.get("read"))
+                cache_write = number(cache.get("write"))
+
+                time_info = json.loads(time_json) if time_json else {}
+                created_ms = number(time_info.get("created"))
+
+                # Context occupancy (Ben's scope addition): tracked from
+                # EVERY qualifying row, independent of the total<=0 skip
+                # below -- an error reply after the prompt was sent still
+                # consumed context. A zero/absent tokens.input is treated
+                # as "no data", not "empty session" (absent-is-not-zero):
+                # input_tokens > 0 excludes both a missing field (number()
+                # returns 0) and a present-but-zero one uniformly.
+                if created_ms > 0 and input_tokens > 0 and created_ms > latest_context_time:
+                    latest_context_time = created_ms
+                    latest_context_tokens = input_tokens
+
+                total = input_tokens + output_tokens + cache_read + cache_write
+                if total <= 0:
+                    continue
+
+                day = date_from_created_ms(time_info.get("created"))
+                model = normalize_model_id(model_id, seen_models)
+            except Exception:
+                continue
+
+            session_key = str(session_id)
+            sessions.add(session_key)
+            active_days.add(day)
+            prompts += 1
+
+            bucket = usage_by_model.setdefault(model, empty_bucket())
+            bucket["inputTokens"] += input_tokens
+            bucket["outputTokens"] += output_tokens
+            bucket["cacheReadInputTokens"] += cache_read
+            bucket["cacheCreationInputTokens"] += cache_write
+
+            if day in recent:
+                recent[day]["messageCount"] += total
+            if day == today:
+                today_prompt_count += 1
+                today_sessions.add(session_key)
+                today_token_total += total
+                today_tokens[model] = today_tokens.get(model, 0) + total
+    except sqlite3.Error as exc:
+        raise NotReady(STATUS_SCHEMA_UNREADABLE, HELP_SCHEMA_UNREADABLE) from exc
+    finally:
+        conn.close()
+
+    stats = {
+        "todayPrompts": today_prompt_count,
+        "todaySessions": len(today_sessions),
+        "todayTotalTokens": today_token_total,
+        "todayTokensByModel": today_tokens,
+        "recentDays": [recent[day] for day in recent_dates],
+        "modelUsage": usage_by_model,
+        "totalPrompts": prompts,
+        "totalSessions": len(sessions),
+        "activeDays": len(active_days),
+        "activeDates": sorted(active_days),
+    }
+    return stats, latest_context_tokens
+
+
+def opencode_provider_disabled(shell_json_path: Path) -> bool:
+    """Honour providers.opencode.enabled === false (D8).
+
+    The agents panel reads this from the plugin's settings object, which is
+    the omarchy.agents entry in shell.json's bar.layout.{left,center,right}
+    minus its id (Main.qml providerEnabled()/settings.providers[id]).
+    Missing file, invalid JSON, or no such key all mean "not disabled" --
+    that is the default the panel itself uses.
+    """
+    try:
+        data = json.loads(shell_json_path.read_text(encoding="utf-8"))
+    except Exception:
+        # Advisory read only: this must never stop the write. Broader than
+        # (OSError, JSONDecodeError) on purpose -- a stray non-UTF-8 byte
+        # raises UnicodeDecodeError (a ValueError, not a JSONDecodeError),
+        # and pathologically deep nesting raises RecursionError; both are
+        # reachable from a file this script does not control.
+        return False
+    if not isinstance(data, dict):
+        return False
+    layout = ((data.get("bar") or {}).get("layout") or {})
+    if not isinstance(layout, dict):
+        return False
+    for section in ("left", "center", "right"):
+        for entry in layout.get(section) or []:
+            if not isinstance(entry, dict) or entry.get("id") != "omarchy.agents":
+                continue
+            providers = entry.get("providers")
+            if not isinstance(providers, dict):
+                continue
+            opencode_settings = providers.get("opencode")
+            if isinstance(opencode_settings, dict) and opencode_settings.get("enabled") is False:
+                return True
+    return False
+
+
+def detect_provider_drift(opencode_config_path: Path) -> str:
+    """Advisory only: never used as the filter (A1), only to report drift.
+
+    Deliberately does not echo the configured provider id(s) into the
+    record -- those come from a file this script does not control, and the
+    shape assertion at the end restricts every emitted string to a fixed
+    charset regardless.
+    """
+    try:
+        data = json.loads(opencode_config_path.read_text(encoding="utf-8"))
+    except Exception:
+        # Advisory read only: see the matching comment in
+        # opencode_provider_disabled -- must never stop the write.
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    providers = data.get("provider")
+    if PROVIDER and isinstance(providers, dict) and providers and PROVIDER not in providers:
+        return STATUS_PROVIDER_DRIFT
+    return ""
+
+
+def build_record() -> dict[str, Any]:
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    # usageStatusText: ONE short fact, never concatenated with another --
+    # see the TEXT_FIELD_RE comment above for the rendering evidence. Each
+    # branch below either sets this once or leaves it "".
+    status_text = ""
+    # authHelpText: the concrete next step, plus any supplementary notes
+    # (stale totals, provider drift) -- safe to combine, this field wraps.
+    help_parts: list[str] = []
+    stats: dict[str, Any] | None = None
+    scan_failed = False
+    # Live-only: never carried forward, never derived from a carried-forward
+    # record -- see scan_opencode_db()'s return-value docstring. Stays None
+    # (say nothing, A4's degrade-honestly rule) unless THIS run's own scan
+    # both succeeded and found a qualifying row.
+    context_tokens: int | None = None
+
+    try:
+        stats, context_tokens = scan_opencode_db(DB_PATH)
+        if number(stats.get("totalPrompts")) == 0:
+            status_text = STATUS_NO_MATCH
+            help_parts.append(HELP_NO_MATCH)
+    except NotReady as exc:
+        scan_failed = True
+        status_text = exc.status_text
+        if exc.auth_help:
+            help_parts.append(exc.auth_help)
+    except Exception:
+        # Never let a raw traceback out (A1): a short, fixed reason only.
+        scan_failed = True
+        status_text = STATUS_GENERIC_FAILURE
+
+    if scan_failed:
+        # Could-not-answer vs never-asked (A2 / feedback_absent_is_not_zero):
+        # only carry forward when a genuine prior record with real data
+        # exists. A machine that has never run OpenCode has no such record,
+        # so this falls through to empty_stats() and the tab correctly
+        # stays absent -- no data is manufactured for a fresh machine.
+        carried = load_prior_stats_for_fallback(OUTPUT_PATH)
+        if carried is not None:
+            stats = carried
+            # The staleness clause goes in authHelpText (wraps), never
+            # appended to status_text (single line, ~40-char hard budget) --
+            # concatenating it there is the exact defect this fixes: it
+            # pushed the combined string past the panel's real truncation
+            # point and silently deleted this clause behind an ellipsis.
+            help_parts.append(STATUS_STALE_TOTALS)
+        else:
+            stats = empty_stats()
+
+    has_local_stats = number(stats.get("totalPrompts")) > 0
+
+    # ready reflects whether THIS run actually confirmed live data.
+    # hasLocalStats can be true from a carried-forward record while ready
+    # stays false -- that combination is exactly what keeps the panel
+    # showing the tab (real totals) with the not-ready status/help text
+    # (the reason), instead of collapsing the module entirely.
+    ready = has_local_stats and not scan_failed
+
+    drift = detect_provider_drift(OPENCODE_CONFIG_PATH)
+    if drift:
+        # Always surfaced in authHelpText (wraps, no budget risk). Only
+        # promoted to usageStatusText when nothing more urgent already
+        # claimed that single line -- a failure or said-zero reason always
+        # wins the one-line budget over an advisory config note.
+        help_parts.append(HELP_PROVIDER_DRIFT)
+        if status_text == "":
+            status_text = STATUS_PROVIDER_DRIFT
+
+    # tierLabel, not usageStatusText: Panel.qml:184 renders tierLabel as the
+    # hero subtitle only while usageStatusText is empty -- a non-empty
+    # usageStatusText REPLACES that line with the failure reason. Putting
+    # the context number here means it only ever appears when there is no
+    # reason being shown, which is exactly the case (a live, successful
+    # scan) where the number is trustworthy. No ceiling, no percent, no
+    # colour (a DB-derived context ceiling was rejected: see README).
+    tier_label = TIER_LABEL
+    if context_tokens is not None and context_tokens > 0:
+        tier_label = f"{TIER_LABEL} - session {format_context_occupancy(context_tokens)}"
+
+    record: dict[str, Any] = {
+        "schemaVersion": 1,
+        "id": AGENT_ID,
+        "name": AGENT_NAME,
+        "updatedAt": now,
+        "ready": ready,
+        "hasLocalStats": has_local_stats,
+        "tierLabel": tier_label,
+        "usageStatusText": status_text,
+        "authHelpText": " - ".join(help_parts),
+        "limits": [],
+    }
+    record.update(stats)
+    return record
+
+
+def _walk_strings(value: Any):
+    """Yield every string leaf and every dict key found in value, recursively.
+
+    Walks tuples as well as lists -- json.dumps() serializes a tuple as an
+    array, so a tuple that skipped this walk would still reach the file.
+    A non-string dict key is rejected outright rather than silently
+    skipped: json.dumps() stringifies e.g. an int key without complaint,
+    so silently skipping it would let an unchecked string reach the file
+    by way of a key.
+    """
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"non-string dict key found: {key!r}")
+            yield key
+            yield from _walk_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _walk_strings(item)
+
+
+def assert_record_shape(record: dict[str, Any]) -> None:
+    """A5: shape-assert before writing -- exact key set, tight string charset.
+
+    This is the last line of defence: even if every upstream filter were
+    somehow bypassed, a title, path, or error body fragment could not pass
+    this check, because none of them fit the allowed charset. usageStatusText
+    and authHelpText get a wider length budget (TEXT_FIELD_RE) since they
+    are hand-authored sentences, not ids or dates -- but never an unbounded
+    or unrestricted one, and never one that can fail the write outright.
+    Matched with fullmatch(), not match() with a trailing "$", which would
+    accept a trailing newline.
+    """
+    keys = set(record.keys())
+    if keys != RECORD_KEYS:
+        raise ValueError(
+            f"record key set drifted: extra={keys - RECORD_KEYS} missing={RECORD_KEYS - keys}"
+        )
+    for key, value in record.items():
+        if key in TEXT_FIELDS:
+            if not isinstance(value, str) or not TEXT_FIELD_RE.fullmatch(value):
+                raise ValueError(f"{key} failed shape assertion: {value!r}")
+            continue
+        for candidate in _walk_strings(value):
+            if not STRING_VALUE_RE.fullmatch(candidate):
+                raise ValueError(f"string value failed shape assertion: {candidate!r}")
+
+
+def write_record_atomic(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
+
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{AGENT_ID}.", suffix="")
+    tmp_path = Path(tmp_name)
+    try:
+        # mkstemp already opens at 0600, but the mode is made explicit and
+        # set before any content is written, per A1 -- the directory is
+        # 0755 and the umask is 0022, so nothing here should rely on an
+        # implicit default.
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def main() -> int:
+    try:
+        if opencode_provider_disabled(SHELL_JSON_PATH):
+            return 0
+        record = build_record()
+        assert_record_shape(record)
+        write_record_atomic(OUTPUT_PATH, record)
+        return 0
+    except Exception as exc:
+        # Nothing sensitive or noisy on stderr (A1): Main.qml pipes this
+        # straight to console.warn in the Quickshell log.
+        print(f"omarchy-agent-usage-opencode: failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

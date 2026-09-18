@@ -1,0 +1,21 @@
+[Unit]
+# This collector ships its own schedule because Omarchy's
+# omarchy-agent-usage-update only globs "$OMARCHY_PATH"/bin/ for collectors,
+# so one installed under ~/.local/bin is never discovered by it. The panel
+# watches the records directory and renders any valid record it finds; the
+# refresh path runs first-party collectors only.
+#
+# Every 2 minutes rather than every 15 because the panel's per-record file
+# watcher applies a rewrite immediately instead of waiting for its own
+# refresh cycle -- so the session-context figure is only useful at a cadence
+# close to live. Measured cost is ~0.6-0.8s of wall time per run: roughly a
+# 0.5% duty cycle at this interval.
+Description=Refresh OpenCode usage for the Omarchy agents panel every 2 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=2min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target
