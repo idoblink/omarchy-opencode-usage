@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Collect OpenCode usage into one display-ready JSON record.
 
-Writes ~/.local/state/omarchy/agents/usage/opencode.json in the same
+Writes ~/.local/state/omarchy/agents/usage/opencode-magpie.json in the same
 contract the stock omarchy-agent-usage-{claude,codex,fireworks} collectors
 use, so the existing Agents bar panel renders an OpenCode tab.
 
@@ -38,7 +38,7 @@ Design constraints, briefly:
   - Could-not-answer vs never-asked: a not-ready record with honestly
     all-zero counters renders identically to a machine that has never run
     OpenCode -- Main.qml's providerHasData() gate hides the tab either way.
-    So when a scan fails AND a prior opencode.json with real totals
+    So when a scan fails AND a prior opencode-magpie.json with real totals
     exists, this run carries those totals forward (ready:false, the
     reason still stated, a stale-totals note added) so the tab survives.
     A fresh machine with no prior record still gets no tab -- nothing is
@@ -57,8 +57,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-AGENT_ID = "opencode"
-AGENT_NAME = "OpenCode"
+AGENT_ID = "opencode-magpie"
+AGENT_NAME = "OpenCode Magpie"
 TIER_LABEL = "Local gateway"
 
 # Which OpenCode provider to count. Empty (the default) counts every
@@ -84,7 +84,7 @@ PROVIDER = os.environ.get("OMARCHY_OPENCODE_PROVIDER", "").strip()
 # charset, and a cap on how many distinct keys may appear. Anything that
 # fails either test is folded into "other" -- which is a real answer, not
 # a silent drop.
-MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z")
+MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,39}\Z")
 MAX_MODEL_KEYS = 24
 
 # Documentation ONLY -- the real enforcement below is ALLOWED_COLUMNS
@@ -118,8 +118,9 @@ FORBIDDEN_TABLES = frozenset(
 # permitted.
 ALLOWED_COLUMNS = frozenset(
     {
-        ("message", "session_id"),
-        ("message", "data"),
+        ("session_message", "session_id"),
+        ("session_message", "type"),
+        ("session_message", "data"),
     }
 )
 
@@ -154,7 +155,7 @@ RECORD_KEYS = frozenset(
 # shape assertion at the end is a real check, not a formality. Matched with
 # fullmatch(), never match() with a trailing "$", which accepts a trailing
 # newline.
-STRING_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:+-]{0,64}")
+STRING_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:/+-]{0,64}")
 
 # usageStatusText and authHelpText are NOT interchangeable-length fields,
 # even though both pass through the same 200-char charset gate below --
@@ -251,7 +252,7 @@ def config_home() -> Path:
 
 
 DB_PATH = data_home() / "opencode" / "opencode.db"
-OUTPUT_PATH = state_home() / "omarchy" / "agents" / "usage" / "opencode.json"
+OUTPUT_PATH = state_home() / "omarchy" / "agents" / "usage" / f"{AGENT_ID}.json"
 SHELL_JSON_PATH = config_home() / "omarchy" / "shell.json"
 OPENCODE_CONFIG_PATH = config_home() / "opencode" / "opencode.json"
 
@@ -570,12 +571,12 @@ def scan_opencode_db(db_path: Path) -> tuple[dict[str, Any], int | None]:
 
         query = (
             "SELECT session_id, "
-            "json_extract(data, '$.role'), "
-            "json_extract(data, '$.providerID'), "
-            "json_extract(data, '$.modelID'), "
+            "type, "
+            "json_extract(data, '$.model.providerID'), "
+            "json_extract(data, '$.model.id'), "
             "json_extract(data, '$.tokens'), "
             "json_extract(data, '$.time') "
-            "FROM message"
+            "FROM session_message"
         )
 
         try:
@@ -662,7 +663,7 @@ def scan_opencode_db(db_path: Path) -> tuple[dict[str, Any], int | None]:
 
 
 def opencode_provider_disabled(shell_json_path: Path) -> bool:
-    """Honour providers.opencode.enabled === false (D8).
+    """Honour providers[AGENT_ID].enabled === false (D8).
 
     The agents panel reads this from the plugin's settings object, which is
     the omarchy.agents entry in shell.json's bar.layout.{left,center,right}
@@ -691,7 +692,7 @@ def opencode_provider_disabled(shell_json_path: Path) -> bool:
             providers = entry.get("providers")
             if not isinstance(providers, dict):
                 continue
-            opencode_settings = providers.get("opencode")
+            opencode_settings = providers.get(AGENT_ID)
             if isinstance(opencode_settings, dict) and opencode_settings.get("enabled") is False:
                 return True
     return False
@@ -713,7 +714,7 @@ def detect_provider_drift(opencode_config_path: Path) -> str:
         return ""
     if not isinstance(data, dict):
         return ""
-    providers = data.get("provider")
+    providers = data.get("providers")
     if PROVIDER and isinstance(providers, dict) and providers and PROVIDER not in providers:
         return STATUS_PROVIDER_DRIFT
     return ""
@@ -813,6 +814,28 @@ def build_record() -> dict[str, Any]:
         "limits": [],
     }
     record.update(stats)
+
+    # Self-set daily token budget: Magpie exposes no quota to read, so this
+    # is a personal target, resetting at local midnight.
+    try:
+        budget = int(os.environ.get("OMARCHY_OPENCODE_DAILY_BUDGET", "1000000"))
+    except ValueError:
+        budget = 1000000
+    if budget > 0 and has_local_stats:
+        import datetime as _dt
+        local_now = _dt.datetime.now().astimezone()
+        reset = (local_now + _dt.timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        used = float(record.get("todayTotalTokens") or 0)
+        record["limits"] = [
+            {
+                "label": "Daily",
+                "title": "Daily",
+                "percent": round(min(100.0, used / budget * 100.0), 1),
+                "resetsAt": reset.isoformat(timespec="seconds"),
+            }
+        ]
     return record
 
 
